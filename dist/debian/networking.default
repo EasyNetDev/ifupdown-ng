@@ -11,3 +11,11 @@ VERBOSE="no"
 # where you might not want to wait for interface deconfiguration to speed up
 # shutdown/reboot.
 SKIP_DOWN_AT_SYSRESET="yes"
+
+# Set to "yes" if you want to have a persistent VRRP subinterfaces during system
+# reboot and shutdown.
+# Standard VRRP implementation is using main interface index to create the VRRP
+# subinterfaces.
+# This will create a file in /var/lib/ifupdown-ng/vrrp-map where will store
+# an internal index for each interface with VRRP and it will reuse these indexes.
+VRRP_PERSISTENT="yes"

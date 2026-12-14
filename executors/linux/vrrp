@@ -38,6 +38,13 @@
 ################################################################################
 #                        VRRP management functions                             #
 ################################################################################
+MAP_FILE_PATH="${VRRP_MAP_PATH:-/var/lib/ifupdown-ng}"
+MAP_FILE="${MAP_FILE_PATH}/vrrp-map"
+
+if [ -f /etc/default/networking ]; then
+	# shellcheck disable=SC1091  # Optional file, present only on target system
+	. /etc/default/networking
+fi
 
 # Check address family protocol: IPv4, IPv6, or invalid
 addr_family() {
@@ -98,6 +105,139 @@ is_vrid() {
 	[ "$1" -ge 1 ] && [ "$1" -le 255 ]
 }
 
+# Get main interface index to compute VRRP interface name
+get_iface_idx_normal() {
+	if [ -n "${MOCK}" ]; then
+		IFINDEX=1
+	else
+		IFINDEX=$(cat "/sys/class/net/${IFACE}/ifindex")
+	fi
+}
+
+# Get an internal index which matches an interface in system to compute VRRP interface name
+# Or add a new one based on last index in our database.
+get_iface_idx_persistent() {
+
+	local MAP_FILE_TMP cidx cidx_last
+	local FLOCK_OK FLOCK_TRIES
+	# if [ -n "${MOCK}" ]; then
+	# 	IFINDEX=1
+	# 	return
+	# fi
+
+	if [ ! -d "${MAP_FILE_PATH}" ]; then
+		# Try to create the path
+		if ! mkdir -p "${MAP_FILE_PATH}" 2>/dev/null; then
+			echo "Couldn't create ${MAP_FILE_PATH}! Please check if you have privileges!" >&2
+			echo "Fallback to interface index VRRP naming!" >&2
+			get_iface_idx_normal
+			return
+		fi
+	fi
+
+	if [ ! -w "${MAP_FILE_PATH}" ]; then
+		echo "Path ${MAP_FILE_PATH} is not writable! Please check if you have privileges!" >&2
+		echo "Fallback to interface index VRRP naming!" >&2
+		get_iface_idx_normal
+		return
+	fi
+
+	if [ ! -f "${MAP_FILE}" ]; then
+		if ! touch "${MAP_FILE}" 2>/dev/null; then
+			echo "Couldn't create ${MAP_FILE}! Please check if you have privileges!" >&2
+			echo "Fallback to interface index VRRP naming!" >&2
+			get_iface_idx_normal
+			return
+		fi
+	fi
+
+	if [ ! -r "${MAP_FILE}" ] || [ ! -w "${MAP_FILE}" ]; then
+		echo "Couldn't access ${MAP_FILE}! Please check if you have privileges!" >&2
+		echo "Fallback to interface index VRRP naming!" >&2
+		get_iface_idx_normal
+		return
+	fi
+
+	# Acquire an exclusive lock so concurrent ifup runs cannot
+	# allocate the same internal index.
+
+	if ! (exec 9>>"${MAP_FILE_PATH}/vrrp-map.lock") 2>/dev/null; then
+		echo "Couldn't open lock file! ..." >&2
+		echo "Fallback to interface index VRRP naming!" >&2
+		get_iface_idx_normal
+		return
+	fi
+
+	# Open the lock file for real in the parent shell (validated above).
+	exec 9>>"${MAP_FILE_PATH}/vrrp-map.lock"
+
+	# BusyBox flock has no -w; emulate a timeout with -n and retries.
+	FLOCK_OK=""
+	FLOCK_TRIES=0
+	while [ "${FLOCK_TRIES}" -lt 30 ]; do
+		if flock -n 9; then
+			FLOCK_OK=yes
+			break
+		fi
+		FLOCK_TRIES=$((FLOCK_TRIES + 1))
+		sleep 1
+	done
+
+	if [ -z "${FLOCK_OK}" ]; then
+		echo "Couldn't acquire lock on ${MAP_FILE_PATH}/vrrp-map.lock!" >&2
+		echo "Fallback to interface index VRRP naming!" >&2
+		exec 9>&-
+		get_iface_idx_normal
+		return
+	fi
+
+	MAP_FILE_TMP=$(mktemp /tmp/vrrp-map-XXXXXXXX)
+
+	sed -e "s/\(.*\)#.*/\1/g" -e "/^$/d" "${MAP_FILE}" >"${MAP_FILE_TMP}"
+
+	# Get our interface index, if exists
+	cidx=$(awk -v i="${IFACE}" '$1==i{print $2; exit}' "${MAP_FILE_TMP}")
+
+	# In case cidx is empty, the file is empty of interface wasn't found in file
+	if [ -z "$cidx" ]; then
+
+		# Get the last interface index from file
+		# Defensive: awk numeric compare cannot yield non-numeric output,
+		# kept in case the awk line above is ever changed.
+		cidx_last=$(awk '($2+0)>m {m=$2+0} END{print m}' "${MAP_FILE_TMP}")
+
+		# If cidx_last is empty, the file is empty and start from 1
+		case "$cidx_last" in
+		'') cidx_last=0 ;; # empty map: start from 1
+		*[!0-9]*)
+			echo "vrrp: WARNING: corrupt index '$cidx_last' in ${MAP_FILE_TMP}, resetting" >&2
+			cidx_last=0
+			;;
+		esac
+
+		cidx=$((cidx_last + 1))
+
+		# Save the new entry to our database file, but only without MOCK
+		printf "%-20s%s\n" "${IFACE}" "${cidx}" >>"${MAP_FILE}"
+	fi
+	rm "${MAP_FILE_TMP}"
+
+	# Release the lock.
+	exec 9>&-
+
+	# Return the internal index.
+	IFINDEX="${cidx}"
+}
+
+# Helper function to get index to compute VRRP interface name
+get_iface_idx() {
+	if [ "${VRRP_PERSISTENT}" = "yes" ]; then
+		get_iface_idx_persistent
+	else
+		get_iface_idx_normal
+	fi
+}
+
 check_vrrp() {
 	# If we don't have vrrp then exit.
 	if [ -z "${IFACE}" ]; then
@@ -114,11 +254,7 @@ check_vrrp() {
 		exit 0
 	fi
 
-	if [ -n "${MOCK}" ]; then
-		IFINDEX=1
-	else
-		IFINDEX=$(cat "/sys/class/net/${IFACE}/ifindex")
-	fi
+	get_iface_idx
 
 }
 
